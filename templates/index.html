@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <title>Math Agent</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/atom-one-dark.min.css') }}">
+    <script src="{{ url_for('static', filename='vendor/marked.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/highlight.min.js') }}"></script>
+    <script>MathJax={tex: {inlineMath:[['$','$'],['\\(','\\)']],displayMath:[['$$','$$'],['\\[','\\]']]}};</script>
+    <script src="{{url_for('static',filename='vendor/tex-mml-chtml.js')}}"></script>
+</head>
+<body>
+
+    <!-- Fond semi-transparent pour fermer les panneaux en tapant à côté -->
+    <div id="overlay" class="overlay" onclick="fermerPanneaux()"></div>
+
+    <!-- Panneau : Historique des discussions -->
+    <aside id="history-panel" class="side-panel">
+        <div class="side-panel-header">
+            <h2 data-i18n="historique">Historique</h2>
+            <button class="icon-btn" onclick="fermerPanneaux()">✕</button>
+        </div>
+        <button class="new-chat-btn" onclick="nouvelleConversation()">
+            <span>＋</span> <span data-i18n="nouvelle_discussion">Nouvelle discussion</span>
+        </button>
+        <div id="conversations-list" class="conversations-list"></div>
+    </aside>
+
+    <!-- Panneau : Réglages -->
+    <aside id="settings-panel" class="side-panel">
+        <div class="side-panel-header">
+            <h2 data-i18n="reglages">Réglages</h2>
+            <button class="icon-btn" onclick="fermerPanneaux()">✕</button>
+        </div>
+
+        <div class="setting-group">
+            <button class="setting-row" onclick="ouvrirHistorique()">
+                📜 <span data-i18n="historique">Historique des discussions</span>
+            </button>
+        </div>
+
+        <div class="setting-group">
+            <label data-i18n="langue">Langue de l'interface</label>
+            <select id="langue-select" onchange="changerLangue(this.value)">
+                <option value="fr">Français</option>
+                <option value="en">English</option>
+            </select>
+        </div>
+
+        <div class="setting-group">
+            <label data-i18n="police">Police de caractères</label>
+            <select id="police-select" onchange="changerPolice(this.value)">
+                <option value="system">Système (par défaut)</option>
+                <option value="serif">Serif</option>
+                <option value="mono">Monospace</option>
+                <option value="rounded">Arrondie</option>
+            </select>
+        </div>
+
+        <div class="setting-group">
+            <label data-i18n="couleur_fond">Couleur de fond</label>
+            <div class="color-swatches">
+                <button class="swatch" style="background:#0f172a" onclick="changerFond('#0f172a','#1e293b')" title="Nuit (défaut)"></button>
+                <button class="swatch" style="background:#111827" onclick="changerFond('#111827','#1f2937')" title="Charbon"></button>
+                <button class="swatch" style="background:#1e1b4b" onclick="changerFond('#1e1b4b','#312e81')" title="Violet nuit"></button>
+                <button class="swatch" style="background:#052e2b" onclick="changerFond('#052e2b','#134e4a')" title="Émeraude sombre"></button>
+                <button class="swatch" style="background:#ffffff" onclick="changerFond('#ffffff','#000000')" title="Blanc"></button>
+                <input type="color" id="couleur-custom" onchange="changerFond(this.value, this.value)" title="Couleur personnalisée">
+            </div>
+        </div>
+    </aside>
+
+    <div class="chat-container">
+        <header>
+            <button class="icon-btn header-btn" onclick="ouvrirHistorique()" title="Historique">☰</button>
+            <h1>🧮 <span data-i18n="bienvenue">Bienvenue Maitre Anbid</span></h1>
+            <button class="icon-btn header-btn" onclick="ouvrirReglages()" title="Réglages">⚙️</button>
+        </header>
+
+        <div id="chat-box" class="chat-box">
+            <div class="msg agent">
+                <b data-i18n="tuteur_ia">Tuteur IA :</b> <span data-i18n="message_bienvenue">Bonjour Anbid ! Pose-moi tes questions de maths ou envoie une photo d'exercice.</span>
+            </div>
+        </div>
+
+        <div class="input-area">
+            <div class="file-actions">
+                <button type="button" class="icon-btn plus-btn" id="plus-btn" onclick="toggleMenu()" title="Ajouter un fichier">＋</button>
+                <div class="attach-menu" id="attach-menu">
+                    <label for="image-input">📷 Photo</label>
+                    <label for="doc-input">📎 Document / Code</label>
+                </div>
+                <input type="file" id="image-input" accept="image/*" capture="environment" onchange="afficherApercu('image')" hidden>
+                <input type="file" id="doc-input" accept=".py,.js,.html,.css,.txt,.pdf" onchange="afficherApercu('doc')" hidden>
+            </div>
+
+            <div class="guidance-selector">
+                <select id="niveau">
+                    <option value="1">1 — Petit indice</option>
+                    <option value="2" selected>2 — Indice détaillé</option>
+                    <option value="3">3 — Méthode</option>
+                    <option value="4">4 — Solution complète</option>
+                </select>
+            </div>
+
+            <textarea id="user-input" rows="1" placeholder="Pose une question ou colle ton code..." onkeydown="handleKeyPress(event)" oninput="ajusterHauteurTextarea(this)"></textarea>
+            <button onclick="envoyerMessage()" class="btn" /*data-i18n="envoyer"*/>🛩️</button>
+        </div>
+
+        <div id="file-preview" class="file-preview"></div>
+    </div>
+
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
