@@ -86,9 +86,7 @@ if not os.path.exists("./docs"):
 # num_predict=-1 : indispensable pour un modèle à raisonnement comme deepseek-r1,
 # sinon Ollama peut couper sa réponse EN PLEIN RAISONNEMENT, avant qu'il ait
 # même donné la réponse finale.
-llm_rapide = ChatOllama(model="llama3", temperature=0.2, num_ctx=8192, num_predict=-1)
-llm_robuste = ChatOllama(model="deepseek-r1:7b", temperature=0.2, num_ctx=16384, num_predict=-1)
-llm = llm_rapide  # utilisé pour l'indexation de secours si besoin
+llm = ChatOllama(model="deepseek-r1:7b", temperature=0.2, num_ctx=16384, num_predict=-1)  # utilisé pour l'indexation de secours si besoin
 llm_vision = ChatOllama(model="llava", temperature=0.2, num_ctx=8192, num_predict=-1)
 
 # 3. Indexation incrémentale : PDF, code/texte, et images
@@ -329,10 +327,10 @@ prompt = ChatPromptTemplate.from_messages([
 print("Fin de l'embedding")
 
 # 6. Chaîne de raisonnement (RAG) — une par modèle, pour basculer dynamiquement
-question_answer_chain_rapide = create_stuff_documents_chain(llm_rapide, prompt)
+question_answer_chain_rapide = create_stuff_documents_chain(llm, prompt)
 rag_chain_rapide = create_retrieval_chain(retriever, question_answer_chain_rapide)
 
-question_answer_chain_robuste = create_stuff_documents_chain(llm_robuste, prompt)
+question_answer_chain_robuste = create_stuff_documents_chain(llm, prompt)
 rag_chain_robuste = create_retrieval_chain(retriever, question_answer_chain_robuste)
 
 # 7. Page principale
