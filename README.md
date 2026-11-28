@@ -1,6 +1,6 @@
 # Math Agent
 
-Assistant de tutorat en mathématiques pour étudiants de classes préparatoires scientifiques. L'application expose une API Flask combinant génération augmentée par récupération (RAG), un agent appelant des outils externes, et quatre niveaux de guidage pédagogique.
+Assistant de tutorat en mathématiques pour étudiants de classes préparatoires scientifiques. L'application expose une API Flask combinant une architecture RAG (Retrieval-Augmented Generation) basée sur les données de l'IMSP, un agent appelant des outils externes, et quatre niveaux de guidage pédagogique.
 
 ## Architecture
 
@@ -19,7 +19,7 @@ Math_agent/
 
 - **Tutorat mathématique** avec 4 niveaux de guidage (indice, indice détaillé, méthode, solution complète).
 - **Agent avec outils** capable de calculer (SymPy), rechercher dans les cours indexés, générer des QCM et envoyer des emails.
-- **RAG de secours** via Chroma + FastEmbed pour les documents PDF, texte et images.
+- **RAG basé sur les données de l'IMSP** via Chroma + FastEmbed pour les documents PDF, texte et images indexés.
 - **Analyse d'images** avec LLaVA pour la transcription d'énoncés, suivie par l'agent pour la résolution.
 - **Analyse de documents** (PDF, code, texte) envoyés par l'utilisateur.
 - **Gestion de conversations** avec historique persistante sur disque.
