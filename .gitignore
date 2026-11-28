@@ -1,0 +1,15 @@
+# Base vectorielle Chroma (binaire volumineux, régénérable)
+chroma_db/
+
+# Cache Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Environnement virtuel
+venv/
+.venv/
+
+# Fichiers OS
+.DS_Store
+Thumbs.db

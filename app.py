@@ -1,4 +1,5 @@
 import os
+import re
 import base64
 import hashlib
 
@@ -16,6 +17,8 @@ from langchain_core.messages import HumanMessage
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from agent_tools import creer_agent  # NOUVEAU : l'agent avec outils
 
 app = Flask(__name__)
 app.secret_key = "change-moi-avec-une-vraie-cle-secrete"
@@ -74,20 +77,53 @@ def ajouter_message(conv_id, role, contenu):
     sauvegarder_conversations()
 
 
+# ---------------------------------------------------------------------------
+# Utilitaires de nettoyage / affichage
+# ---------------------------------------------------------------------------
+def nettoyer_reponse(texte):
+    """Retire le raisonnement interne (<think>...</think>) de deepseek-r1."""
+    if not isinstance(texte, str):
+        texte = str(texte)
+    texte = re.sub(r"<think>.*?</think>", "", texte, flags=re.DOTALL)
+    texte = re.sub(r"^.*?</think>", "", texte, flags=re.DOTALL)  # balise ouvrante manquante
+    return texte.strip()
+
+
+NOMS_OUTILS = {
+    "calculer": "Calcul exact (SymPy)",
+    "chercher_cours": "Recherche dans les cours",
+    "generer_quiz": "Génération de quiz",
+    "envoyer_email": "Envoi d'email",
+}
+
+
+def formater_trace(trace):
+    """Texte Markdown listant les outils appelés (visible dans l'interface existante)."""
+    if not trace:
+        return ""
+    lignes = ["", "", "---", "🔧 **Outils utilisés par l'agent :**"]
+    for t in trace:
+        nom = NOMS_OUTILS.get(t["outil"], t["outil"])
+        args = ", ".join(
+            f"{k}={str(v)[:80]}" for k, v in t["args"].items() if k != "contenu"
+        )
+        lignes.append(f"- **{nom}** ({args})")
+    return "\n".join(lignes)
+
+
 # 1. Vérification du dossier de documents
 if not os.path.exists("./docs"):
     os.makedirs("./docs")
 
-# 2. Modèles Ollama (définis ici pour pouvoir décrire les images dès l'indexation)
-# llama3 : rapide, utilisé pour les niveaux de guidage légers (indices).
-# deepseek-r1 : modèle "à raisonnement" (réfléchit étape par étape en interne
-# avant de répondre) — plus lent mais plus rigoureux, réservé aux niveaux qui
-# demandent une vraie résolution complète.
-# num_predict=-1 : indispensable pour un modèle à raisonnement comme deepseek-r1,
-# sinon Ollama peut couper sa réponse EN PLEIN RAISONNEMENT, avant qu'il ait
-# même donné la réponse finale.
-llm = ChatOllama(model="deepseek-r1:7b", temperature=0.2, num_ctx=16384, num_predict=-1)  # utilisé pour l'indexation de secours si besoin
-llm_vision = ChatOllama(model="llava", temperature=0.2, num_ctx=8192, num_predict=-1)
+# 2. Modèles Ollama
+# llm_rapide  : llama3 — rapide, supporte les outils (utilisé par l'agent et les niveaux 1-2).
+# llm_robuste : deepseek-r1:7b — modèle à raisonnement, plus lent mais plus rigoureux (niveaux 3-4,
+#               en mode de secours sans agent).
+# num_predict=-1 : indispensable pour deepseek-r1, sinon Ollama peut couper sa réponse
+# EN PLEIN RAISONNEMENT.
+llm_rapide = ChatOllama(model="qwen2.5:3b", temperature=0.2, num_ctx=4096, num_predict=512,keep_alive="30m")
+llm_robuste = ChatOllama(model="deepseek-r1:7b", temperature=0.2, num_ctx=10000, num_predict=-1, keep_alive="30m")
+llm_vision = ChatOllama(model="llava", temperature=0.2, num_ctx=8192, num_predict=-1, keep_alive="30m")
 
 # 3. Indexation incrémentale : PDF, code/texte, et images
 INDEX_FILE = "docs_index.json"
@@ -194,6 +230,10 @@ else:
 
 print("Votre IA est prête et à jour !")
 retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
+
+# Deux agents utilisant les mêmes outils, mais des modèles différents
+agent_rapide = creer_agent(retriever, llm_rapide)
+agent_robuste = creer_agent(retriever, llm_robuste)
 
 # 4. Niveaux de guidage
 GUIDANCE_LEVELS = {
@@ -326,12 +366,45 @@ prompt = ChatPromptTemplate.from_messages([
 ])
 print("Fin de l'embedding")
 
-# 6. Chaîne de raisonnement (RAG) — une par modèle, pour basculer dynamiquement
-question_answer_chain_rapide = create_stuff_documents_chain(llm, prompt)
+# 6. Chaînes RAG de secours (sans outils) — une par modèle
+question_answer_chain_rapide = create_stuff_documents_chain(llm_rapide, prompt)
 rag_chain_rapide = create_retrieval_chain(retriever, question_answer_chain_rapide)
 
-question_answer_chain_robuste = create_stuff_documents_chain(llm, prompt)
+question_answer_chain_robuste = create_stuff_documents_chain(llm_robuste, prompt)
 rag_chain_robuste = create_retrieval_chain(retriever, question_answer_chain_robuste)
+
+
+def repondre_rag(question, niveau, guidance, historique):
+    """Mode de secours : RAG classique sans outils."""
+    chaine = rag_chain_robuste if niveau >= 3 else rag_chain_rapide
+    response = chaine.invoke({
+        "input": question,
+        "guidance": guidance,
+        "historique": historique
+    })
+    return nettoyer_reponse(response["answer"])
+
+
+def repondre_agent(question, guidance, historique, niveau):
+    """Choisit le modèle selon le niveau de guidage."""
+
+    modele_agent = agent_robuste if niveau >= 3 else agent_rapide
+
+    try:
+        reponse, trace = modele_agent(question, historique, guidance)
+        reponse = nettoyer_reponse(reponse)
+
+        if reponse:
+            return reponse, trace
+
+    except Exception as e:
+        print(
+            f"[ERREUR AGENT - niveau {niveau}] {e}",
+            flush=True
+        )
+
+    return None, []
+
 
 # 7. Page principale
 @app.route("/")
@@ -372,12 +445,14 @@ def supprimer_conversation(conv_id):
     sauvegarder_conversations()
     return jsonify({"ok": True})
 
-# 8. API de chat textuel
+# 8. API de chat textuel — utilise l'AGENT par défaut
+#    (envoyer {"mode": "rag"} pour forcer l'ancien mode sans outils)
 @app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.json or {}
     question = data.get("message", "").strip()
     niveau = data.get("niveau", 1)
+    mode = data.get("mode", "agent")
     conv_id = get_or_create_conversation(data.get("conversation_id"))
 
     try:
@@ -397,36 +472,35 @@ def chat():
     guidance = GUIDANCE_LEVELS[niveau]
     historique = get_historique_texte(conv_id)
 
-    # Niveaux 1-2 (indices) : réponse courte, le modèle rapide suffit.
-    # Niveaux 3-4 (méthode/solution complète) : vrai raisonnement mathématique
-    # nécessaire, on bascule sur le modèle à raisonnement, plus lent mais plus fiable.
-    rag_chain_choisie = rag_chain_robuste if niveau >= 3 else rag_chain_rapide
+    reponse_texte, trace = None, []
+    if mode == "agent":
+        reponse_texte, trace = repondre_agent(question, guidance, historique,niveau)
 
-    try:
-        response = rag_chain_choisie.invoke({
-            "input": question,
-            "guidance": guidance,
-            "historique": historique
-        })
-        reponse_texte = response["answer"]
-    except Exception as e:
-        print(f"[ERREUR chat] {e}")
-        return jsonify({
-            "reponse": "Une erreur interne est survenue, réessaie dans quelques instants.",
-            "niveau": niveau,
-            "conversation_id": conv_id
-        }), 500
+    if not reponse_texte:  # mode "rag" demandé, ou agent en échec
+        try:
+            reponse_texte = repondre_rag(question, niveau, guidance, historique,niveau)
+            trace = []
+        except Exception as e:
+            print(f"[ERREUR chat] {e}")
+            return jsonify({
+                "reponse": "Une erreur interne est survenue, réessaie dans quelques instants.",
+                "niveau": niveau,
+                "conversation_id": conv_id
+            }), 500
 
+    # L'historique garde la réponse propre ; l'interface reçoit en plus la liste des outils.
     ajouter_message(conv_id, "user", question)
     ajouter_message(conv_id, "assistant", reponse_texte)
 
     return jsonify({
-        "reponse": reponse_texte,
+        "reponse": reponse_texte + formater_trace(trace),
+        "trace": trace,
         "niveau": niveau,
         "conversation_id": conv_id
     })
 
 # 9. API pour les exercices en image
+#    LLaVA ne fait que LIRE l'énoncé ; l'agent (avec SymPy) fait le raisonnement.
 @app.route("/api/chat-image", methods=["POST"])
 def chat_image():
     if "image" not in request.files:
@@ -455,8 +529,39 @@ def chat_image():
 
     image_bytes = file.read()
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+    image_part = {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}
+    }
 
-    prompt_image = f"""
+    # Étape 1 : LLaVA transcrit l'énoncé (sans le résoudre)
+    enonce = None
+    try:
+        msg_lecture = HumanMessage(content=[
+            {"type": "text", "text": (
+                "Transcris fidèlement l'énoncé de mathématiques présent sur cette image, "
+                "formules incluses. Ne le résous pas. Si une partie est illisible, indique-le."
+            )},
+            image_part,
+        ])
+        enonce = nettoyer_reponse(llm_vision.invoke([msg_lecture]).content)
+    except Exception as e:
+        print(f"[ERREUR lecture image] {e}")
+
+    reponse_texte, trace = None, []
+
+    # Étape 2 : l'agent résout à partir de la transcription
+    if enonce:
+        question_agent = (
+            f"{prompt_texte}\n\n"
+            "Énoncé lu sur l'image (transcrit par un modèle de vision, il peut contenir "
+            f"des erreurs de lecture) :\n{enonce}"
+        )
+        reponse_texte, trace = repondre_agent(question_agent, guidance, historique,niveau)
+
+    # Secours : ancien comportement (LLaVA répond directement)
+    if not reponse_texte:
+        prompt_image = f"""
 {guidance}
 
 Réponds TOUJOURS en français.
@@ -471,35 +576,30 @@ Analyse attentivement l'exercice présent sur l'image.
 Réponds uniquement à partir de ce qui est visible et compréhensible
 sur l'image. Si une partie de l'énoncé est illisible, indique-le.
 """
-
-    message = HumanMessage(
-        content=[
-            {"type": "text", "text": prompt_image},
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:image/jpeg;base64,{image_b64}"
-                }
-            }
-        ]
-    )
-
-    try:
-        response = llm_vision.invoke([message])
-        reponse_texte = response.content
-    except Exception as e:
-        print(f"[ERREUR chat_image] {e}")
-        return jsonify({
-            "reponse": "Impossible d'analyser cette image pour le moment.",
-            "niveau": niveau,
-            "conversation_id": conv_id
-        }), 500
+        try:
+            message = HumanMessage(content=[{"type": "text", "text": prompt_image}, image_part])
+            reponse_texte = nettoyer_reponse(llm_vision.invoke([message]).content)
+            trace = []
+        except Exception as e:
+            print(f"[ERREUR chat_image] {e}")
+            return jsonify({
+                "reponse": "Impossible d'analyser cette image pour le moment.",
+                "niveau": niveau,
+                "conversation_id": conv_id
+            }), 500
 
     ajouter_message(conv_id, "user", f"[Image] {prompt_texte}")
     ajouter_message(conv_id, "assistant", reponse_texte)
 
+    # On affiche l'énoncé lu pour que l'étudiant puisse repérer une erreur de lecture
+    entete = ""
+    if enonce:
+        extrait = enonce[:400] + ("…" if len(enonce) > 400 else "")
+        entete = f"📷 **Énoncé lu sur l'image :**\n> {extrait}\n\n"
+
     return jsonify({
-        "reponse": reponse_texte,
+        "reponse": entete + reponse_texte + formater_trace(trace),
+        "trace": trace,
         "niveau": niveau,
         "conversation_id": conv_id
     })
@@ -569,7 +669,7 @@ Contenu du fichier envoyé ({file.filename}) :
         # on utilise le modèle à raisonnement, plus fiable pour une vraie analyse.
         modele_choisi = llm_robuste if (niveau >= 3 or len(contenu) > 4000) else llm_rapide
         response = modele_choisi.invoke(prompt_document)
-        reponse_texte = response.content
+        reponse_texte = nettoyer_reponse(response.content)
 
         ajouter_message(conv_id, "user", f"[Fichier {file.filename}] {prompt_texte}")
         ajouter_message(conv_id, "assistant", reponse_texte)
@@ -587,4 +687,4 @@ Contenu du fichier envoyé ({file.filename}) :
 
 # 11. Lancement du serveur
 if __name__ == "__main__":
-    app.run(host="0.0.0.0",port=5000)
+    app.run(host="0.0.0.0", port=5000)
