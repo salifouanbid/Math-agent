@@ -40,6 +40,78 @@ def _parse(texte):
     return parse_expr(texte, transformations=TRANSFORMS)
 
 
+
+def _calculer_sympy(operation, expression, variable="x"):
+    """Exécute une opération symbolique et renvoie son résultat canonique."""
+    v = sp.Symbol(variable)
+
+    if operation == "resoudre":
+        if "=" in expression:
+            gauche, droite = expression.split("=", 1)
+            eq = sp.Eq(_parse(gauche), _parse(droite))
+        else:
+            eq = _parse(expression)
+        resultat = sp.solve(eq, v)
+    elif operation == "deriver":
+        resultat = sp.diff(_parse(expression), v)
+    elif operation == "integrer":
+        resultat = sp.integrate(_parse(expression), v)
+    elif operation == "simplifier":
+        resultat = sp.simplify(_parse(expression))
+    elif operation == "evaluer":
+        resultat = sp.N(_parse(expression))
+    else:
+        raise ValueError(f"Opération inconnue : {operation}")
+
+    return f"Résultat : {resultat}\nLaTeX : {sp.latex(resultat)}"
+
+
+def verifier_trace_calculs(trace):
+    """Rejoue les appels SymPy et compare les sorties de la trace.
+
+    Ce contrôle certifie uniquement que les sorties des outils SymPy sont
+    reproductibles. Il ne certifie pas toute la démonstration rédigée par l'IA.
+    """
+    controles = []
+    erreurs = []
+    for entree in trace or []:
+        if entree.get("outil") != "calculer":
+            continue
+        args = entree.get("args", {})
+        try:
+            resultat_recalcule = _calculer_sympy(
+                args.get("operation", ""),
+                args.get("expression", ""),
+                args.get("variable", "x"),
+            )
+            resultat_agent = str(entree.get("resultat", ""))
+            concordant = resultat_recalcule == resultat_agent
+            controles.append({
+                "operation": args.get("operation"),
+                "expression": args.get("expression"),
+                "concordant": concordant,
+            })
+            if not concordant:
+                erreurs.append(
+                    f"Résultat non concordant pour {args.get('operation')} "
+                    f"({args.get('expression')}). Résultat recalculé : {resultat_recalcule}"
+                )
+        except Exception as exc:
+            controles.append({
+                "operation": args.get("operation"),
+                "expression": args.get("expression"),
+                "concordant": False,
+            })
+            erreurs.append(f"Impossible de vérifier un calcul SymPy : {exc}")
+
+    return {
+        "a_des_calculs": bool(controles),
+        "valide": bool(controles) and not erreurs,
+        "controles": controles,
+        "erreurs": erreurs,
+    }
+
+
 def creer_agent(retriever, llm_texte):
     """
     Crée l'agent mathématique.
@@ -58,66 +130,13 @@ def creer_agent(retriever, llm_texte):
         expression: str,
         variable: str = "x"
     ) -> str:
+        """Effectue un calcul symbolique exact avec SymPy.
+
+        Opérations : resoudre, deriver, integrer, simplifier, evaluer.
+        Les puissances s'écrivent avec ** (exemple : x**2).
         """
-        Effectue un calcul mathématique exact avec SymPy.
-
-        IMPORTANT :
-        - Pour une dérivée, expression doit contenir UNIQUEMENT
-          la fonction à dériver, jamais diff(...).
-        - Écris x³ sous la forme x**3.
-        - Écris x² sous la forme x**2.
-        - Écris les puissances avec ** ou ^.
-        - Utilise la variable indiquée dans variable.
-
-        Opérations :
-        resoudre, deriver, integrer, simplifier, evaluer.
-        """
-
         try:
-            v = sp.Symbol(variable)
-
-            if operation == "resoudre":
-
-                if "=" in expression:
-                    gauche, droite = expression.split("=", 1)
-
-                    eq = sp.Eq(
-                        _parse(gauche),
-                        _parse(droite)
-                    )
-                else:
-                    eq = _parse(expression)
-
-                resultat = sp.solve(eq, v)
-
-            elif operation == "deriver":
-                resultat = sp.diff(
-                    _parse(expression), v
-                )
-
-            elif operation == "integrer":
-                resultat = sp.integrate(
-                    _parse(expression), v
-                )
-
-            elif operation == "simplifier":
-                resultat = sp.simplify(
-                    _parse(expression)
-                )
-
-            elif operation == "evaluer":
-                resultat = sp.N(
-                    _parse(expression)
-                )
-
-            else:
-                return "Opération inconnue."
-
-            return (
-                f"Résultat : {resultat}\n"
-                f"LaTeX : {sp.latex(resultat)}"
-            )
-
+            return _calculer_sympy(operation, expression, variable)
         except Exception as e:
             return f"Erreur de calcul : {str(e)}"
 
@@ -250,26 +269,12 @@ def creer_agent(retriever, llm_texte):
 
     RÈGLES :
 
-   1. CALCULS
-           Pour toute résolution, dérivation ou intégration,
-           utilise obligatoirement l'outil calculer.
-   
-           Pour une dérivation :
-           - Transmets uniquement la fonction dans expression.
-           - N'écris jamais diff(...) dans expression.
-           - Convertis les puissances en notation Python :
-           x³ devient x**3, x² devient x**2.
-           - Indique operation="deriver".
-           - Indique la variable correcte.
-   
-           Exemple :
-           Pour f(x) = x³ + 2x² - 5x, appelle calculer avec :
-           operation="deriver"
-           expression="x**3 + 2*x**2 - 5*x"
-           variable="x"
-   
-           Le résultat retourné par SymPy est la référence.
-           Ne le remplace jamais par un résultat deviné.
+    1. CALCULS
+    Pour toute résolution, dérivation ou intégration,
+    utilise l'outil calculer.
+
+    Ne prétends jamais avoir effectué un calcul avec SymPy
+    si tu n'as pas réellement appelé l'outil.
 
     2. COURS
     Utilise chercher_cours lorsqu'une recherche dans
@@ -304,7 +309,7 @@ def creer_agent(retriever, llm_texte):
         question,
         historique="",
         guidance="",
-        max_etapes=3
+        max_etapes=6
     ):
         """
         Retourne :
@@ -364,7 +369,9 @@ def creer_agent(retriever, llm_texte):
                     trace.append({
                         "outil": nom,
                         "args": arguments,
-                        "resultat": str(resultat)[:500],
+                        # Ne pas tronquer les résultats SymPy : le vérificateur doit
+                    # pouvoir comparer la sortie complète au recalcul.
+                    "resultat": str(resultat) if nom == "calculer" else str(resultat)[:500],
                     })
 
                     # Retour du résultat au modèle

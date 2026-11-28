@@ -18,7 +18,7 @@ from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from agent_tools import creer_agent  # NOUVEAU : l'agent avec outils
+from agent_tools import creer_agent, verifier_trace_calculs
 
 app = Flask(__name__)
 app.secret_key = "change-moi-avec-une-vraie-cle-secrete"
@@ -115,15 +115,29 @@ def formater_trace(trace):
 if not os.path.exists("./docs"):
     os.makedirs("./docs")
 
-# 2. Modèles Ollama
-# llm_rapide  : llama3 — rapide, supporte les outils (utilisé par l'agent et les niveaux 1-2).
-# llm_robuste : deepseek-r1:7b — modèle à raisonnement, plus lent mais plus rigoureux (niveaux 3-4,
-#               en mode de secours sans agent).
-# num_predict=-1 : indispensable pour deepseek-r1, sinon Ollama peut couper sa réponse
-# EN PLEIN RAISONNEMENT.
-llm_rapide = ChatOllama(model="qwen2.5:3b", temperature=0.2, num_ctx=4096, num_predict=512,keep_alive="30m")
-llm_robuste = ChatOllama(model="deepseek-r1:7b", temperature=0.2, num_ctx=10000, num_predict=-1, keep_alive="30m")
-llm_vision = ChatOllama(model="llava", temperature=0.2, num_ctx=8192, num_predict=-1, keep_alive="30m")
+# 2. Modèles Ollama — stratégie en cascade
+# Qwen 2.5 3B : niveaux 1 et 2, ainsi que l'agent qui utilise les outils.
+# DeepSeek R1 1.5B : modèle principal pour les niveaux 3 et 4.
+# DeepSeek R1 7B : DERNIER RECOURS seulement si le modèle principal échoue
+# (exception, réponse vide ou réponse manifestement inexploitable).
+# Important : une réponse grammaticalement correcte mais mathématiquement fausse
+# ne peut pas être détectée de façon fiable par ce simple contrôle technique.
+llm_rapide = ChatOllama(
+    model="qwen2.5:3b", temperature=0.2, num_ctx=4096,
+    num_predict=512, keep_alive="30m"
+)
+llm_intermediaire = ChatOllama(
+    model="deepseek-r1:1.5b", temperature=0.2, num_ctx=8192,
+    num_predict=-1, keep_alive="30m"
+)
+llm_robuste = ChatOllama(
+    model="deepseek-r1:7b", temperature=0.2, num_ctx=10000,
+    num_predict=-1, keep_alive="30m"
+)
+llm_vision = ChatOllama(
+    model="llava", temperature=0.2, num_ctx=8192,
+    num_predict=-1, keep_alive="30m"
+)
 
 # 3. Indexation incrémentale : PDF, code/texte, et images
 INDEX_FILE = "docs_index.json"
@@ -231,9 +245,8 @@ else:
 print("Votre IA est prête et à jour !")
 retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
 
-# Deux agents utilisant les mêmes outils, mais des modèles différents
-agent_rapide = creer_agent(retriever, llm_rapide)
-agent_robuste = creer_agent(retriever, llm_robuste)
+# NOUVEAU : l'agent (outils SymPy, recherche de cours, quiz, email)
+agent = creer_agent(retriever, llm_rapide)
 
 # 4. Niveaux de guidage
 GUIDANCE_LEVELS = {
@@ -327,12 +340,16 @@ Ne prétends jamais qu'une information vient des cours si elle n'y figure pas.
 Réponds TOUJOURS en français, quelle que soit la langue de la question ou du contexte.
 si l'etudiant pose une question de cours a la fin fais lui faire un petit quiz pour verifier si il a compris.ce quiz sera en form de questions a choix multiple et il entre les reponses tu verifies et lui fais un retour.
 
-RÈGLE — PRÉCISION (IMPORTANT) :
-- Vérifie toujours tes calculs avant de répondre : refais le calcul une seconde
-  fois mentalement pour t'assurer qu'il est correct avant de l'écrire.
-- Ne donne jamais un résultat approximatif présenté comme exact. Si tu n'es pas
-  certain d'un résultat, dis-le explicitement plutôt que d'affirmer à tort.
-- Utilise systématiquement une notation mathématique rigoureuse et cohérente.
+RÈGLE — PRÉCISION ET OUTILS :
+- Pour toute dérivée, intégrale, résolution d'équation ou simplification,
+  appelle l'outil calculer. N'invente jamais un résultat de calcul.
+- Recopie fidèlement le résultat fourni par SymPy avant de l'expliquer.
+- Les puissances doivent être écrites avec ** dans les arguments de calcul
+  (exemple : x**3, jamais x3 ou x^3 dans l'expression envoyée à l'outil).
+- Ne présente jamais une vérification d'outil comme une certification de toute
+  la démonstration : les arguments et les étapes de preuve doivent rester justifiés.
+- Ne donne jamais un résultat approximatif présenté comme exact.
+- Utilise une notation mathématique rigoureuse et cohérente.
 
 RÈGLE — FICHIERS LATEX TÉLÉCHARGEABLES :
 - Si l'étudiant demande un document LaTeX (une fiche, un corrigé, un cours mis
@@ -366,44 +383,146 @@ prompt = ChatPromptTemplate.from_messages([
 ])
 print("Fin de l'embedding")
 
-# 6. Chaînes RAG de secours (sans outils) — une par modèle
+# 6. Chaînes RAG — Qwen pour les niveaux 1-2, DeepSeek 1.5B pour 3-4.
+# Le modèle 7B n'est pas utilisé ici en fonctionnement normal.
 question_answer_chain_rapide = create_stuff_documents_chain(llm_rapide, prompt)
 rag_chain_rapide = create_retrieval_chain(retriever, question_answer_chain_rapide)
+
+question_answer_chain_intermediaire = create_stuff_documents_chain(llm_intermediaire, prompt)
+rag_chain_intermediaire = create_retrieval_chain(retriever, question_answer_chain_intermediaire)
 
 question_answer_chain_robuste = create_stuff_documents_chain(llm_robuste, prompt)
 rag_chain_robuste = create_retrieval_chain(retriever, question_answer_chain_robuste)
 
 
+def reponse_exploitable(texte):
+    """Contrôle technique minimal : détecte les réponses vides ou les échecs explicites.
+    Ce contrôle ne prouve PAS que le raisonnement mathématique est juste."""
+    if not isinstance(texte, str):
+        return False
+    propre = nettoyer_reponse(texte)
+    if not propre:
+        return False
+    marqueurs_echec = (
+        "je n'ai pas pu terminer",
+        "je ne peux pas répondre",
+        "une erreur est survenue",
+        "an error occurred",
+        "error:",
+    )
+    return not any(m in propre.lower() for m in marqueurs_echec)
+
+
+def invoquer_avec_dernier_recours(modele_principal, prompt_texte, origine):
+    """Essaie d'abord le modèle prévu ; appelle le 7B uniquement en cas d'échec technique."""
+    try:
+        resultat = nettoyer_reponse(modele_principal.invoke(prompt_texte).content)
+        if reponse_exploitable(resultat):
+            return resultat
+        print(f"[{origine}] Réponse principale inexploitable : recours au DeepSeek 7B.", flush=True)
+    except Exception as e:
+        print(f"[{origine}] Modèle principal en échec ({e}) : recours au DeepSeek 7B.", flush=True)
+
+    resultat_secours = nettoyer_reponse(llm_robuste.invoke(prompt_texte).content)
+    if not reponse_exploitable(resultat_secours):
+        raise RuntimeError("Le modèle principal et le modèle de secours n'ont pas fourni de réponse exploitable.")
+    return resultat_secours
+
+
 def repondre_rag(question, niveau, guidance, historique):
-    """Mode de secours : RAG classique sans outils."""
-    chaine = rag_chain_robuste if niveau >= 3 else rag_chain_rapide
-    response = chaine.invoke({
+    """RAG avec cascade : Qwen 3B ou DeepSeek 1.5B, puis 7B seulement en secours."""
+    chaine_principale = rag_chain_intermediaire if niveau >= 3 else rag_chain_rapide
+    try:
+        resultat = chaine_principale.invoke({
+            "input": question,
+            "guidance": guidance,
+            "historique": historique
+        })
+        reponse = nettoyer_reponse(resultat.get("answer", ""))
+        if reponse_exploitable(reponse):
+            return reponse
+        print("[RAG] Réponse principale inexploitable : recours au DeepSeek 7B.", flush=True)
+    except Exception as e:
+        print(f"[RAG] Modèle principal en échec ({e}) : recours au DeepSeek 7B.", flush=True)
+
+    # Le 7B n'est invoqué qu'après l'échec du modèle prévu pour le niveau demandé.
+    # On conserve ici la recherche documentaire : le modèle de secours reçoit aussi les cours.
+    resultat_secours = rag_chain_robuste.invoke({
         "input": question,
         "guidance": guidance,
         "historique": historique
     })
-    return nettoyer_reponse(response["answer"])
+    reponse_secours = nettoyer_reponse(resultat_secours.get("answer", ""))
+    if not reponse_exploitable(reponse_secours):
+        raise RuntimeError("Le modèle principal et le DeepSeek 7B n'ont pas fourni de réponse exploitable.")
+    return reponse_secours
 
 
-def repondre_agent(question, guidance, historique, niveau):
-    """Choisit le modèle selon le niveau de guidage."""
+def repondre_agent(question, guidance, historique):
+    """Agent outillé pour tous les niveaux, avec contrôle déterministe des appels SymPy.
 
-    modele_agent = agent_robuste if niveau >= 3 else agent_rapide
-
+    Le 7B n'est appelé que si un calcul SymPy échoue ou si sa sortie ne concorde
+    pas avec le recalcul indépendant effectué par le vérificateur.
+    """
     try:
-        reponse, trace = modele_agent(question, historique, guidance)
+        reponse, trace = agent(question, historique, guidance)
         reponse = nettoyer_reponse(reponse)
+        if not reponse_exploitable(reponse):
+            raise RuntimeError("Réponse de l'agent vide ou inexploitable")
 
-        if reponse:
-            return reponse, trace
+        verification = verifier_trace_calculs(trace)
+        if verification["erreurs"]:
+            print("[VERIFICATION SYMPY] Échec : recours au DeepSeek 7B.", flush=True)
+            prompt_secours = f"""
+Tu es un second tuteur mathématique. Une vérification automatique a signalé
+un problème dans la réponse précédente. Réévalue le problème indépendamment.
+N'affirme pas qu'une preuve est certifiée. Si l'énoncé ou les calculs sont
+ambigus, explique précisément la limite.
 
+Question :
+{question}
+
+Réponse précédente à contrôler :
+{reponse}
+
+Résultats du vérificateur :
+{json.dumps(verification['erreurs'], ensure_ascii=False)}
+
+Niveau de guidage à respecter :
+{guidance}
+
+Historique :
+{historique}
+"""
+            reponse = nettoyer_reponse(llm_robuste.invoke(prompt_secours).content)
+            if not reponse_exploitable(reponse):
+                raise RuntimeError("Le modèle de secours n'a pas fourni de réponse exploitable")
+            verification["statut"] = "Reprise par le modèle de secours après anomalie SymPy ; résultat à contrôler."
+            verification["recours_7b"] = True
+        elif verification["a_des_calculs"]:
+            verification["statut"] = (
+                "Les sorties des calculs SymPy ont été recalculées et concordent. "
+                "La démonstration complète n'est pas formellement certifiée."
+            )
+            verification["recours_7b"] = False
+        else:
+            verification["statut"] = (
+                "Aucun calcul symbolique vérifiable n'a été exécuté. "
+                "Le raisonnement rédigé n'est pas certifié."
+            )
+            verification["recours_7b"] = False
+
+        return reponse, trace, verification
     except Exception as e:
-        print(
-            f"[ERREUR AGENT - niveau {niveau}] {e}",
-            flush=True
-        )
-
-    return None, []
+        print(f"[AGENT indisponible] {e}", flush=True)
+        return None, [], {
+            "a_des_calculs": False,
+            "valide": False,
+            "controles": [],
+            "erreurs": [str(e)],
+            "statut": "Agent indisponible ; bascule vers le mode RAG.",
+            "recours_7b": False,
+        }
 
 
 # 7. Page principale
@@ -445,8 +564,8 @@ def supprimer_conversation(conv_id):
     sauvegarder_conversations()
     return jsonify({"ok": True})
 
-# 8. API de chat textuel — utilise l'AGENT par défaut
-#    (envoyer {"mode": "rag"} pour forcer l'ancien mode sans outils)
+# 8. API de chat textuel — utilise l'AGENT outillé par défaut à tous les niveaux.
+#    Le mode RAG forcé reste disponible, mais ses réponses ne passent pas par SymPy.
 @app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.json or {}
@@ -473,12 +592,18 @@ def chat():
     historique = get_historique_texte(conv_id)
 
     reponse_texte, trace = None, []
+    verification = {
+        "statut": "Réponse non vérifiée par SymPy (mode RAG).",
+        "a_des_calculs": False,
+        "valide": False,
+        "recours_7b": False,
+    }
     if mode == "agent":
-        reponse_texte, trace = repondre_agent(question, guidance, historique,niveau)
+        reponse_texte, trace, verification = repondre_agent(question, guidance, historique)
 
     if not reponse_texte:  # mode "rag" demandé, ou agent en échec
         try:
-            reponse_texte = repondre_rag(question, niveau, guidance, historique,niveau)
+            reponse_texte = repondre_rag(question, niveau, guidance, historique)
             trace = []
         except Exception as e:
             print(f"[ERREUR chat] {e}")
@@ -493,8 +618,9 @@ def chat():
     ajouter_message(conv_id, "assistant", reponse_texte)
 
     return jsonify({
-        "reponse": reponse_texte + formater_trace(trace),
+        "reponse": reponse_texte + "\n\n🧮 **Vérification :** " + verification.get("statut", "Non vérifiée.") + formater_trace(trace),
         "trace": trace,
+        "verification": verification,
         "niveau": niveau,
         "conversation_id": conv_id
     })
@@ -549,6 +675,12 @@ def chat_image():
         print(f"[ERREUR lecture image] {e}")
 
     reponse_texte, trace = None, []
+    verification = {
+        "statut": "L'image n'a pas pu être transcrite puis vérifiée par l'agent.",
+        "a_des_calculs": False,
+        "valide": False,
+        "recours_7b": False,
+    }
 
     # Étape 2 : l'agent résout à partir de la transcription
     if enonce:
@@ -557,7 +689,7 @@ def chat_image():
             "Énoncé lu sur l'image (transcrit par un modèle de vision, il peut contenir "
             f"des erreurs de lecture) :\n{enonce}"
         )
-        reponse_texte, trace = repondre_agent(question_agent, guidance, historique,niveau)
+        reponse_texte, trace, verification = repondre_agent(question_agent, guidance, historique)
 
     # Secours : ancien comportement (LLaVA répond directement)
     if not reponse_texte:
@@ -598,8 +730,9 @@ sur l'image. Si une partie de l'énoncé est illisible, indique-le.
         entete = f"📷 **Énoncé lu sur l'image :**\n> {extrait}\n\n"
 
     return jsonify({
-        "reponse": entete + reponse_texte + formater_trace(trace),
+        "reponse": entete + reponse_texte + "\n\n🧮 **Vérification :** " + verification.get("statut", "Non vérifiée.") + formater_trace(trace),
         "trace": trace,
+        "verification": verification,
         "niveau": niveau,
         "conversation_id": conv_id
     })
@@ -665,11 +798,12 @@ Demande de l'étudiant :
 Contenu du fichier envoyé ({file.filename}) :
 {contenu}
 """
-        # Niveau élevé (méthode/solution complète) ou fichier volumineux :
-        # on utilise le modèle à raisonnement, plus fiable pour une vraie analyse.
-        modele_choisi = llm_robuste if (niveau >= 3 or len(contenu) > 4000) else llm_rapide
-        response = modele_choisi.invoke(prompt_document)
-        reponse_texte = nettoyer_reponse(response.content)
+        # Niveaux 1-2 : Qwen 3B. Niveaux 3-4 ou fichier long : DeepSeek 1.5B.
+        # DeepSeek 7B n'est appelé que si le modèle principal échoue techniquement.
+        modele_choisi = llm_intermediaire if (niveau >= 3 or len(contenu) > 4000) else llm_rapide
+        reponse_texte = invoquer_avec_dernier_recours(
+            modele_choisi, prompt_document, "Analyse de document"
+        )
 
         ajouter_message(conv_id, "user", f"[Fichier {file.filename}] {prompt_texte}")
         ajouter_message(conv_id, "assistant", reponse_texte)
